@@ -223,6 +223,20 @@ async def nodriver_kham_check_realname_dialog(tab, config_dict):
 
 ---
 
+## 特殊設計 4: 瀏覽器原生 alert（#452）
+
+寬宏有些頁面只回傳一段 `<script>alert(...);self.location.href=...</script>`。2026-12-03 實測：票區已售完時，電腦配位頁 `UTK0201_001.aspx?...&PERFORMANCE_PRICE_AREA_ID=<票區>` 回傳 `alert('該票區已售完！')`，再轉回 `UTK0201_000` 票區列表。票區列表的空位數可能是舊的，所以會點到伺服器認為已售完的票區。
+
+原生 alert 開著時，分頁上所有 `Runtime.evaluate` 都會卡住，程式就停在那裡。處理方式：
+
+- `nodriver_kham_main()` 進場時呼叫 `_register_kham_dialog_handler()`，每個分頁註冊一次 `JavascriptDialogOpening` handler。
+- 只自動按掉寬宏家族網站（寬宏、年代、UDN、中職各站）上的一般 alert。confirm／prompt、結帳與付款頁（UTK0206、UTK0207）、登入頁（UTK1306）的對話框，以及暫停中的任何對話框，都留給使用者。登入頁留給使用者，是為了避免密碼錯誤時自動登入一直重試。
+- 訊息含「售完」時，從對話框網址取出 `PERFORMANCE_PRICE_AREA_ID` 記到 `_state["sold_out_area_ids"]`。`nodriver_kham_area_auto_select()` 表格模式依 `<tr>` 的 `id`（即票區 ID）略過這些票區，改選其他符合的票區，或依原本的規則重新整理。
+- 票區列沒有 ID 的版面（年代的 `li.main`）無法略過這些票區，會先等一個「自動刷新頁面間隔」再重選，以免立刻又點到同一區。
+- 依「自動刷新頁面間隔」重新整理後清空這份清單，讓釋出的票還有機會買到。如果這次讀到的票區列表是空的（頁面還沒載入完成），就不清空。
+
+---
+
 ## UTK RWD 版差異（中職售票）
 
 中信兄弟、味全龍、富邦悍將的售票網是寬宏 UTK 系統的 RWD 新版（ASP.NET Core 改寫），同系統的籃球隊新北中信特攻（TPBL）、臺北富邦勇士（PLG）也適用。各站併入 `src/platforms/kham.py`，與寬宏共用 `nodriver_kham_main()`，不是獨立的平台檔。
