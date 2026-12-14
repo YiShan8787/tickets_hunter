@@ -112,6 +112,97 @@ def _is_cart_success_message(dialog_text):
 _state = {}
 
 
+# Stage 12: native alerts. kham answers some order pages with nothing but
+# <script>alert(...);self.location.href=...</script>. Verified 2026-12-03:
+# UTK0201_001 for a sold-out area returns alert('該票區已售完！') and then goes
+# back to the UTK0201_000 area list. A native alert blocks every
+# Runtime.evaluate on the tab, so the bot froze until the user pressed OK
+# (#452). The area list can still show seats for that area (stale count), so
+# the area is also remembered and skipped on the next pick.
+CONST_KHAM_SOLD_OUT_ALERT_KEYWORDS = ("售完",)
+# Hosts whose alerts the handler may accept; the tab can wander elsewhere.
+CONST_KHAM_ALERT_HOSTS = ("kham.com.tw", "ticket.com.tw", "tickets.udnfunlife.com")
+# Pages whose alerts stay with the user: checkout / payment, and the login page
+# (an accepted login error would let the auto-login retry a wrong password).
+CONST_KHAM_ALERT_USER_PAGES = ("utk0206", "utk0207", "/utk13/utk1306_", "/utk1306_")
+
+
+def _get_price_area_id(url):
+    """PERFORMANCE_PRICE_AREA_ID of a kham order-page URL (any key case)."""
+    try:
+        query = urllib.parse.urlparse(str(url)).query
+        for key, values in urllib.parse.parse_qs(query).items():
+            if key.upper() == "PERFORMANCE_PRICE_AREA_ID" and values and values[0]:
+                return values[0]
+    except Exception:
+        pass
+    return None
+
+
+def _get_area_row_id(row_html):
+    """id of an area-list <tr> (the area's PERFORMANCE_PRICE_AREA_ID), or None."""
+    match = re.match(r'\s*<tr\b[^>]*?\sid="([^"]+)"', row_html or "", re.IGNORECASE)
+    return match.group(1) if match else None
+
+
+def _register_kham_dialog_handler(tab, config_dict):
+    """Stage 12: accept native alerts on kham-family pages, once per tab (#452).
+
+    Only plain alerts are accepted. confirm()/prompt() ask a question the bot
+    cannot answer safely, the checkout page belongs to the user, and a paused
+    bot leaves every dialog alone; those stay open for the user.
+    """
+    if _state.get("dialog_handler_tab") is tab:
+        return
+
+    debug = util.create_debug_logger(config_dict)
+
+    async def handle_kham_dialog(event):
+        if os.path.exists(util.get_instance_state_path(CONST_MAXBOT_INT28_FILE)):
+            return
+        message = event.message or ""
+        # The dialog's own document; tab.target.url can still be the previous page.
+        dialog_url = event.url or (tab.target.url if getattr(tab, "target", None) else "")
+
+        if event.type_ != cdp.page.DialogType.ALERT:
+            debug.log(f"[KHAM ALERT] {event.type_.value} dialog left to the user: '{message}'")
+            return
+        url_lower = str(dialog_url).lower()
+        host = urllib.parse.urlparse(url_lower).hostname or ""
+        is_kham_host = is_utk_rwd_url(url_lower) or any(
+            host == h or host.endswith("." + h) for h in CONST_KHAM_ALERT_HOSTS)
+        if not is_kham_host:
+            return
+        if any(page in url_lower for page in CONST_KHAM_ALERT_USER_PAGES):
+            debug.log(f"[KHAM ALERT] Alert on checkout/login page left to the user: '{message}'")
+            return
+
+        debug.log(f"[KHAM ALERT] Native alert: '{message}'")
+
+        if any(kw in message for kw in CONST_KHAM_SOLD_OUT_ALERT_KEYWORDS):
+            area_id = _get_price_area_id(dialog_url)
+            if area_id:
+                _state.setdefault("sold_out_area_ids", set()).add(area_id)
+                debug.log(f"[KHAM ALERT] Area {area_id} reported sold out, skipping it until the next reload")
+
+        try:
+            await tab.send(cdp.page.handle_java_script_dialog(accept=True))
+            debug.log("[KHAM ALERT] Alert accepted")
+        except Exception as exc:
+            # -32602: already closed (by the user or another platform's handler).
+            if "No dialog is showing" in str(exc) or "-32602" in str(exc):
+                debug.log("[KHAM ALERT] Alert already closed")
+            else:
+                debug.log(f"[KHAM ALERT] Failed to accept alert: {exc}")
+
+    try:
+        tab.add_handler(cdp.page.JavascriptDialogOpening, handle_kham_dialog)
+        _state["dialog_handler_tab"] = tab
+        debug.log("[KHAM ALERT] Native alert handler registered")
+    except Exception as exc:
+        debug.log(f"[KHAM ALERT] Failed to register alert handler: {exc}")
+
+
 # ====================================================================================
 # UTK RWD sites: 中職售票 (中信兄弟 / 味全龍 / 富邦悍將) and the basketball teams on the
 # same system (中信特攻 under tix.ctbcsports.com/DEA, 臺北富邦勇士)
@@ -907,7 +998,16 @@ async def nodriver_kham_product(tab, domain_name, config_dict):
     """
     debug = util.create_debug_logger(config_dict)
 
+    # Guard: don't re-click within 2 seconds of last successful click
+    import time as _time
+    last_clicked = _state.get("date_last_clicked_time", 0)
+    if _time.time() - last_clicked < 2.0:
+        return True
+
     is_date_assign_by_bot = await nodriver_kham_date_auto_select(tab, domain_name, config_dict)
+
+    if is_date_assign_by_bot:
+        _state["date_last_clicked_time"] = _time.time()
 
     if not is_date_assign_by_bot:
         # Click "not on sale now" dialog button if exists
@@ -1004,24 +1104,23 @@ async def nodriver_kham_date_auto_select(tab, domain_name, config_dict):
                 if '前往購票' not in row_html:
                     continue
 
-            # Filter: check price availability (for kham/ticket)
-            if 'udnfunlife' not in domain_name:
+            # Filter: check price availability (ticket.com only uses <del> marker)
+            # KHAM uses lightblue for both "not yet on sale" and "sold out" states;
+            # the disabled-button check above already excludes truly unavailable rows,
+            # so skip the lightblue heuristic for kham.com to avoid false negatives.
+            if 'udnfunlife' not in domain_name and 'ticket.com' in domain_name:
                 if '<td' in row_html:
-                    disabled_marker = '<del>' if 'ticket.com' in domain_name else '"lightblue"'
-                    # Split by <td to get each column
                     td_array = row_html.split('<td')
                     if len(td_array) > 3:
-                        # 4th td is the price column (date, location, price, order)
                         td_target = td_array[3]
-                        # Split prices by Chinese comma
                         price_array = td_target.split('、')
                         is_all_price_disabled = True
                         for each_price in price_array:
-                            if disabled_marker not in each_price:
+                            if '<del>' not in each_price:
                                 is_all_price_disabled = False
                                 break
                         if is_all_price_disabled:
-                            debug.log(f"Skipping row: all prices are disabled")
+                            debug.log(f"Skipping row: all prices are disabled (ticket.com)")
                             continue
 
             formated_area_list.append(row)
@@ -1034,6 +1133,27 @@ async def nodriver_kham_date_auto_select(tab, domain_name, config_dict):
             import re
             display_text = re.sub(r'\s+', ' ', formated_area_list_text[0]).strip()
             debug.log(f"First row text sample: {display_text[:80]}")
+            # Log all PERFORMANCE_IDs so multi-instance can target each zone directly
+            try:
+                perf_ids = await tab.evaluate('''
+                    (() => {
+                        const rows = document.querySelectorAll("#PerformanceListTable table.ss tr, table#PerformanceListTable tr");
+                        const ids = [];
+                        rows.forEach(r => {
+                            const btn = r.querySelector("button[onclick]");
+                            if (btn) {
+                                const oc = btn.getAttribute("onclick") || "";
+                                const m = oc.match(/[Pp][Ee][Rr][Ff][Oo][Rr][Mm][Aa][Nn][Cc][Ee][_][Ii][Dd]=([A-Z0-9]+)/i);
+                                if (m) ids.push(m[1]);
+                            }
+                        });
+                        return ids.join(",");
+                    })()
+                ''')
+                if perf_ids:
+                    debug.log(f"[ALL PERFORMANCE_IDs] {perf_ids}")
+            except Exception as exc:
+                debug.log(f"[PERF_IDs] diag error: {exc}")
 
     # Apply keyword matching (similar to TixCraft)
     matched_blocks = None
@@ -1557,7 +1677,7 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
         # Handle table mode - use DOM element operations (similar to date_auto_select)
 
         # Determine selector
-        selector = "table#salesTable > tbody > tr[class='status_tr']"
+        selector = "table#salesTable > tbody > tr"
         if 'ticket.com.tw' in domain_name:
             selector = "li.main"
         elif 'udnfunlife' in domain_name:
@@ -1568,6 +1688,7 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
             # Columns by data-title (票區/票價/空位); a sold-out row reads 售完
             selector = CONST_UTK_RWD_AREA_ROW_SELECTOR
 
+        debug.log(f"[KHAM AREA] Using selector: {selector}")
         # Get all area rows using query_selector_all
         area_list = None
         try:
@@ -1575,9 +1696,34 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
         except Exception as exc:
             debug.log(f"query_selector_all error: {exc}")
 
+        if not area_list or len(area_list) == 0:
+            # Log page snippet to diagnose selector mismatch
+            try:
+                body_snippet = await tab.evaluate('''
+                    (() => {
+                        const t = document.querySelector("table#salesTable");
+                        if (!t) {
+                            const tables = document.querySelectorAll("table");
+                            return "No salesTable; tables=" + tables.length + " ids=" + Array.from(tables).map(t=>t.id||"(no-id)").join(",");
+                        }
+                        const rows = t.querySelectorAll("tr");
+                        const info = Array.from(rows).slice(0,4).map(r => "class=" + r.className + " text=" + r.innerText.substring(0,40)).join(" | ");
+                        return "salesTable rows=" + rows.length + " :: " + info;
+                    })()
+                ''')
+                debug.log(f"[KHAM AREA] Page diag: {body_snippet}")
+            except Exception as exc:
+                debug.log(f"[KHAM AREA] Page diag error: {exc}")
+
         # Format area list with filtering
         formated_area_list = []
         formated_area_list_text = []
+        sold_out_area_ids = _state.get("sold_out_area_ids") or set()
+        skipped_sold_out = 0
+        has_row_ids = False
+        # Raw row count, read by nodriver_kham_performance: a list read before
+        # the page parsed (0 rows) must not clear the sold-out areas.
+        _state["last_area_row_count"] = len(area_list) if area_list else 0
 
         if area_list and len(area_list) > 0:
             for row in area_list:
@@ -1592,6 +1738,20 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
                 if not row_text:
                     continue
 
+                # Filter: skip header rows (contain <th> elements or known header keywords)
+                if '<th' in row_html or ('顏色' in row_text and '票區' in row_text and '票價' in row_text):
+                    continue
+
+                # An area kham already answered "sold out" for (#452): its
+                # row may still list seats from a stale count.
+                if sold_out_area_ids:
+                    row_id = _get_area_row_id(row_html)
+                    if row_id:
+                        has_row_ids = True
+                    if row_id and row_id in sold_out_area_ids:
+                        skipped_sold_out += 1
+                        continue
+
                 # Filter: check if sold out
                 if '售完' in row_text or ' Soldout' in row_html:
                     continue
@@ -1604,7 +1764,19 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
                 formated_area_list.append(row)
                 formated_area_list_text.append(row_text)
 
+        # Rows without an area id (ticket.com.tw li.main) cannot skip the area
+        # kham called sold out, so the same stale row would be clicked again at
+        # once. Hold off one reload interval instead, as a reload would (#322).
+        if sold_out_area_ids and area_list and not has_row_ids:
+            _state.pop("sold_out_area_ids", None)
+            wait_sec = max(util.get_reload_interval(config_dict), CONST_KHAM_RELOAD_SETTLE)
+            debug.log(f"[KHAM AREA] Sold-out area not identifiable in this list, waiting {wait_sec}s")
+            await asyncio_sleep_with_pause_check(wait_sec)
+            return False, False, False
+
         if debug.enabled:
+            if skipped_sold_out:
+                debug.log(f"[KHAM AREA] Skipped {skipped_sold_out} area(s) reported sold out")
             debug.log(f"Valid area rows count: {len(formated_area_list)}")
             if formated_area_list and len(formated_area_list) > 0:
                 # Clean up whitespace for display
@@ -1930,6 +2102,22 @@ async def nodriver_kham_performance(tab, config_dict, ocr, domain_name, model_na
 
     if is_need_refresh:
         debug.log("is_need_refresh:", is_need_refresh)
+        # After 5 consecutive zero-row reloads, go back to homepage to pick a
+        # different zone instead of refreshing the same sold-out area page.
+        _state["consecutive_zero_area"] = _state.get("consecutive_zero_area", 0) + 1
+        if _state["consecutive_zero_area"] >= 5:
+            _state["consecutive_zero_area"] = 0
+            _state.pop("date_last_clicked_time", None)  # Reset click guard
+            homepage = config_dict.get("homepage", "")
+            if homepage:
+                debug.log(f"[KHAM PERFORMANCE] 5 zero-row reloads, returning to homepage to try another zone")
+                try:
+                    await tab.get(homepage)
+                except Exception as exc:
+                    debug.log(f"[KHAM PERFORMANCE] Homepage navigation error: {exc}")
+                reload_interval = util.get_reload_interval(config_dict)
+                await tab.sleep(max(reload_interval, CONST_KHAM_RELOAD_SETTLE))
+                return is_price_assign_by_bot, False
         # Stage 5: area sold out / keyword not matched -> reload and retry.
         try:
             await tab.reload()
@@ -1940,6 +2128,11 @@ async def nodriver_kham_performance(tab, config_dict, ocr, domain_name, model_na
         # rate (#322); the settle floor applies even when the interval is 0.
         reload_interval = util.get_reload_interval(config_dict)
         await tab.sleep(max(reload_interval, CONST_KHAM_RELOAD_SETTLE))
+        # A sold-out area gets seats back when other carts expire, so after a
+        # throttled reload every area may be tried again (#452). Not when this
+        # round read an unparsed list (0 rows): the skip was never applied.
+        if _state.get("last_area_row_count", 0) > 0:
+            _state.pop("sold_out_area_ids", None)
         # The page is reloading and the current DOM is stale, so skip the
         # captcha/submit attempt this round. Returning is_captcha_sent=False
         # makes the caller skip the add-to-cart submit (avoids the wasted
@@ -1981,6 +2174,9 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
             "shown_checkout_message": False,
             "udn_quick_buy_submitted": False,
         })
+
+    # Stage 12: before any click that can land on an alert-only page (#452).
+    _register_kham_dialog_handler(tab, config_dict)
 
     # 中職 RWD sites: every page-type check below reads the kham-layout URL;
     # raw_url stays the address to show or open.
