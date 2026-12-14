@@ -998,7 +998,16 @@ async def nodriver_kham_product(tab, domain_name, config_dict):
     """
     debug = util.create_debug_logger(config_dict)
 
+    # Guard: don't re-click within 2 seconds of last successful click
+    import time as _time
+    last_clicked = _state.get("date_last_clicked_time", 0)
+    if _time.time() - last_clicked < 2.0:
+        return True
+
     is_date_assign_by_bot = await nodriver_kham_date_auto_select(tab, domain_name, config_dict)
+
+    if is_date_assign_by_bot:
+        _state["date_last_clicked_time"] = _time.time()
 
     if not is_date_assign_by_bot:
         # Click "not on sale now" dialog button if exists
@@ -1095,24 +1104,23 @@ async def nodriver_kham_date_auto_select(tab, domain_name, config_dict):
                 if '前往購票' not in row_html:
                     continue
 
-            # Filter: check price availability (for kham/ticket)
-            if 'udnfunlife' not in domain_name:
+            # Filter: check price availability (ticket.com only uses <del> marker)
+            # KHAM uses lightblue for both "not yet on sale" and "sold out" states;
+            # the disabled-button check above already excludes truly unavailable rows,
+            # so skip the lightblue heuristic for kham.com to avoid false negatives.
+            if 'udnfunlife' not in domain_name and 'ticket.com' in domain_name:
                 if '<td' in row_html:
-                    disabled_marker = '<del>' if 'ticket.com' in domain_name else '"lightblue"'
-                    # Split by <td to get each column
                     td_array = row_html.split('<td')
                     if len(td_array) > 3:
-                        # 4th td is the price column (date, location, price, order)
                         td_target = td_array[3]
-                        # Split prices by Chinese comma
                         price_array = td_target.split('、')
                         is_all_price_disabled = True
                         for each_price in price_array:
-                            if disabled_marker not in each_price:
+                            if '<del>' not in each_price:
                                 is_all_price_disabled = False
                                 break
                         if is_all_price_disabled:
-                            debug.log(f"Skipping row: all prices are disabled")
+                            debug.log(f"Skipping row: all prices are disabled (ticket.com)")
                             continue
 
             formated_area_list.append(row)
@@ -1125,6 +1133,27 @@ async def nodriver_kham_date_auto_select(tab, domain_name, config_dict):
             import re
             display_text = re.sub(r'\s+', ' ', formated_area_list_text[0]).strip()
             debug.log(f"First row text sample: {display_text[:80]}")
+            # Log all PERFORMANCE_IDs so multi-instance can target each zone directly
+            try:
+                perf_ids = await tab.evaluate('''
+                    (() => {
+                        const rows = document.querySelectorAll("#PerformanceListTable table.ss tr, table#PerformanceListTable tr");
+                        const ids = [];
+                        rows.forEach(r => {
+                            const btn = r.querySelector("button[onclick]");
+                            if (btn) {
+                                const oc = btn.getAttribute("onclick") || "";
+                                const m = oc.match(/[Pp][Ee][Rr][Ff][Oo][Rr][Mm][Aa][Nn][Cc][Ee][_][Ii][Dd]=([A-Z0-9]+)/i);
+                                if (m) ids.push(m[1]);
+                            }
+                        });
+                        return ids.join(",");
+                    })()
+                ''')
+                if perf_ids:
+                    debug.log(f"[ALL PERFORMANCE_IDs] {perf_ids}")
+            except Exception as exc:
+                debug.log(f"[PERF_IDs] diag error: {exc}")
 
     # Apply keyword matching (similar to TixCraft)
     matched_blocks = None
@@ -1648,7 +1677,7 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
         # Handle table mode - use DOM element operations (similar to date_auto_select)
 
         # Determine selector
-        selector = "table#salesTable > tbody > tr[class='status_tr']"
+        selector = "table#salesTable > tbody > tr"
         if 'ticket.com.tw' in domain_name:
             selector = "li.main"
         elif 'udnfunlife' in domain_name:
@@ -1659,12 +1688,32 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
             # Columns by data-title (票區/票價/空位); a sold-out row reads 售完
             selector = CONST_UTK_RWD_AREA_ROW_SELECTOR
 
+        debug.log(f"[KHAM AREA] Using selector: {selector}")
         # Get all area rows using query_selector_all
         area_list = None
         try:
             area_list = await tab.query_selector_all(selector)
         except Exception as exc:
             debug.log(f"query_selector_all error: {exc}")
+
+        if not area_list or len(area_list) == 0:
+            # Log page snippet to diagnose selector mismatch
+            try:
+                body_snippet = await tab.evaluate('''
+                    (() => {
+                        const t = document.querySelector("table#salesTable");
+                        if (!t) {
+                            const tables = document.querySelectorAll("table");
+                            return "No salesTable; tables=" + tables.length + " ids=" + Array.from(tables).map(t=>t.id||"(no-id)").join(",");
+                        }
+                        const rows = t.querySelectorAll("tr");
+                        const info = Array.from(rows).slice(0,4).map(r => "class=" + r.className + " text=" + r.innerText.substring(0,40)).join(" | ");
+                        return "salesTable rows=" + rows.length + " :: " + info;
+                    })()
+                ''')
+                debug.log(f"[KHAM AREA] Page diag: {body_snippet}")
+            except Exception as exc:
+                debug.log(f"[KHAM AREA] Page diag error: {exc}")
 
         # Format area list with filtering
         formated_area_list = []
@@ -1687,6 +1736,10 @@ async def nodriver_kham_area_auto_select(tab, domain_name, config_dict, area_key
                     break
 
                 if not row_text:
+                    continue
+
+                # Filter: skip header rows (contain <th> elements or known header keywords)
+                if '<th' in row_html or ('顏色' in row_text and '票區' in row_text and '票價' in row_text):
                     continue
 
                 # An area kham already answered "sold out" for (#452): its
@@ -2049,6 +2102,22 @@ async def nodriver_kham_performance(tab, config_dict, ocr, domain_name, model_na
 
     if is_need_refresh:
         debug.log("is_need_refresh:", is_need_refresh)
+        # After 5 consecutive zero-row reloads, go back to homepage to pick a
+        # different zone instead of refreshing the same sold-out area page.
+        _state["consecutive_zero_area"] = _state.get("consecutive_zero_area", 0) + 1
+        if _state["consecutive_zero_area"] >= 5:
+            _state["consecutive_zero_area"] = 0
+            _state.pop("date_last_clicked_time", None)  # Reset click guard
+            homepage = config_dict.get("homepage", "")
+            if homepage:
+                debug.log(f"[KHAM PERFORMANCE] 5 zero-row reloads, returning to homepage to try another zone")
+                try:
+                    await tab.get(homepage)
+                except Exception as exc:
+                    debug.log(f"[KHAM PERFORMANCE] Homepage navigation error: {exc}")
+                reload_interval = util.get_reload_interval(config_dict)
+                await tab.sleep(max(reload_interval, CONST_KHAM_RELOAD_SETTLE))
+                return is_price_assign_by_bot, False
         # Stage 5: area sold out / keyword not matched -> reload and retry.
         try:
             await tab.reload()

@@ -174,6 +174,10 @@ _TICKETPLUS_SESSION_CONTAINERS_JS = '''
         sessionContainers = Array.from(document.querySelectorAll('div#buyTicket div.row.pa-4'))
             .filter(c => c.querySelector('button.nextBtn'));
     }
+
+    if (sessionContainers.length === 0) {
+        sessionContainers = Array.from(document.querySelectorAll('div#buyTicket div.sesstion-item, div#buyTicket div.row.pa-4'));
+    }
 '''
 
 

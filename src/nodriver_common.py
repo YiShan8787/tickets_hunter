@@ -1360,14 +1360,18 @@ def get_extension_config(config_dict, args=None):
         raise FileNotFoundError("Could not find or download Chrome browser")
 
     # Normal mode: auto-detect (host=None, port=None) to let NoDriver start the browser
-    conf = Config(browser_args=browser_args, sandbox=sandbox, headless=config_dict["advanced"]["headless"], browser_executable_path=chrome_path)
+    user_data_dir = config_dict.get("advanced", {}).get("user_data_dir", "")
+    if user_data_dir:
+        conf = Config(browser_args=browser_args, sandbox=sandbox, headless=config_dict["advanced"]["headless"], browser_executable_path=chrome_path, user_data_dir=user_data_dir)
+    else:
+        conf = Config(browser_args=browser_args, sandbox=sandbox, headless=config_dict["advanced"]["headless"], browser_executable_path=chrome_path)
     return conf
 
 def nodriver_overwrite_prefs(conf):
     #print(conf.user_data_dir)
     prefs_filepath = os.path.join(conf.user_data_dir,"Default")
     if not os.path.exists(prefs_filepath):
-        os.mkdir(prefs_filepath)
+        os.makedirs(prefs_filepath, exist_ok=True)
     prefs_filepath = os.path.join(prefs_filepath,"Preferences")
 
     prefs_dict = {
