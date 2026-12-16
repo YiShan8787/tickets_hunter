@@ -2186,6 +2186,17 @@ async def nodriver_kham_main(tab, url, config_dict, ocr):
     domain_name = url.split('/')[2]
     debug = util.create_debug_logger(config_dict)
 
+    # Stage 12: detect rate-limit page ("請求頻率過高") and back off
+    try:
+        page_text = await tab.evaluate("document.body ? document.body.innerText : ''")
+        if page_text and '請求頻率過高' in page_text:
+            debug.log("[KHAM RATE LIMIT] Request frequency too high, waiting 30 seconds...")
+            await asyncio_sleep_with_pause_check(30, config_dict)
+            await tab.reload()
+            return False
+    except Exception:
+        pass
+
     if is_rwd and await nodriver_utk_rwd_ensure_login(tab, url, config_dict, ocr):
         return tab
 
